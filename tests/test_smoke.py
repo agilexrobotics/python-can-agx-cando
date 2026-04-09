@@ -1,4 +1,6 @@
 import importlib
+import pathlib
+import subprocess
 import sys
 import time
 import types
@@ -296,6 +298,26 @@ class SmokeTests(unittest.TestCase):
         with mock.patch.object(dll_mod.os, "name", "posix"):
             with self.assertRaises(OSError):
                 dll_mod.load_cando_dll()
+
+    def test_setup_py_only_allows_windows_installs(self):
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        result = subprocess.run(
+            [sys.executable, "setup.py", "--name"],
+            cwd=str(repo_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+
+        if sys.platform == "win32":
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertEqual(result.stdout.strip(), "python-can-agx-cando")
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(
+                "can only be built or installed on Windows",
+                result.stderr,
+            )
 
 
 if __name__ == "__main__":
