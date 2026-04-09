@@ -21,7 +21,7 @@ setup(
     long_description=README,
     long_description_content_type="text/markdown",
     license="MIT",
-    url="https://github.com/kehuanjack/python-can-agx-cando",
+    url="https://github.com/agilexrobotics/python-can-agx-cando",
     python_requires=">=3.6",
     packages=find_packages(include=["agx_cando", "agx_cando.*"]),
     install_requires=["python-can>=3.3"],
@@ -41,7 +41,7 @@ setup(
         ]
     },
     project_urls={
-        "Homepage": "https://github.com/kehuanjack/python-can-agx-cando",
+        "Homepage": "https://github.com/agilexrobotics/python-can-agx-cando",
     },
     package_data={
         "agx_cando": [

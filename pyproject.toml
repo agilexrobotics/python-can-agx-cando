@@ -25,7 +25,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/kehuanjack/python-can-agx-cando"
+Homepage = "https://github.com/agilexrobotics/python-can-agx-cando"
 
 [project.entry-points."can.interface"]
 agx_cando = "agx_cando.bus:AgxCandoBus"

@@ -34,7 +34,7 @@ No other fallback path is used by default.
 ## Install
 
 ```powershell
-git clone https://github.com/kehuanjack/python-can-agx-cando.git
+git clone https://github.com/agilexrobotics/python-can-agx-cando.git
 cd python-can-agx-cando
 pip3 install .
 ```
