@@ -1,6 +1,8 @@
+import contextlib
+import ctypes
 import importlib
 import pathlib
-import subprocess
+import runpy
 import sys
 import time
 import types
@@ -81,6 +83,9 @@ class FakeDll:
         self.closed = False
         self.stopped = False
         self.read_frames = []
+        self.events = []
+        self.freed = False
+        self.list_freed = False
 
         self.cando_list_malloc = FakeCFunc(self._cando_list_malloc)
         self.cando_list_free = FakeCFunc(self._cando_list_free)
@@ -104,6 +109,7 @@ class FakeDll:
 
     def _cando_list_free(self, handle):
         del handle
+        self.list_freed = True
         return True
 
     def _cando_list_scan(self, handle):
@@ -124,10 +130,12 @@ class FakeDll:
 
     def _cando_free(self, handle):
         del handle
+        self.freed = True
         return True
 
     def _cando_open(self, handle):
         del handle
+        self.events.append("open")
         return True
 
     def _cando_close(self, handle):
@@ -147,6 +155,7 @@ class FakeDll:
 
     def _cando_set_timing(self, handle, timing_ptr):
         del handle
+        self.events.append("timing")
         timing = timing_ptr._obj
         self.last_timing = (
             timing.prop_seg,
@@ -159,11 +168,13 @@ class FakeDll:
 
     def _cando_start(self, handle, mode):
         del handle
+        self.events.append("start")
         self.started_mode = int(mode)
         return True
 
     def _cando_stop(self, handle):
         del handle
+        self.events.append("stop")
         self.stopped = True
         return True
 
@@ -213,6 +224,44 @@ def import_modules():
     return package, bus_mod, dll_mod, sys.modules["can"]
 
 
+class FakeReceiver:
+    @staticmethod
+    def discard_pending(vendor, device):
+        vendor.events.append("drain")
+        vendor.read_frames.clear()
+
+    def __init__(self, vendor, device):
+        vendor.events.append("receiver_start")
+        self.record = None
+
+    def recv(self, timeout):
+        record, self.record = self.record, None
+        return record
+
+    def stop(self):
+        return True
+
+    def destroy(self):
+        pass
+
+
+class FakeReceiveDll:
+    def __init__(self, drain_status=1, abi=2):
+        self.agx_rx_abi_version = FakeCFunc(mock.Mock(return_value=abi))
+        self.agx_rx_drain = FakeCFunc(mock.Mock(return_value=drain_status))
+        self.agx_rx_create = FakeCFunc(mock.Mock(return_value=1))
+        self.agx_rx_pop = FakeCFunc(mock.Mock(return_value=0))
+        self.agx_rx_stop = FakeCFunc(mock.Mock(return_value=1))
+        self.agx_rx_destroy = FakeCFunc(mock.Mock(return_value=1))
+
+
+@contextlib.contextmanager
+def fake_native_bus(bus_mod, vendor):
+    with mock.patch.object(bus_mod, "load_cando_dll", return_value=vendor):
+        with mock.patch.object(bus_mod, "NativeReceiver", FakeReceiver):
+            yield
+
+
 class SmokeTests(unittest.TestCase):
     def tearDown(self):
         sys.modules.pop("can", None)
@@ -224,7 +273,7 @@ class SmokeTests(unittest.TestCase):
         _, bus_mod, _, _ = import_modules()
         fake_dll = FakeDll(device_count=3)
 
-        with mock.patch.object(bus_mod, "load_cando_dll", return_value=fake_dll):
+        with fake_native_bus(bus_mod, fake_dll):
             configs = bus_mod.AgxCandoBus._detect_available_configs()
 
         self.assertEqual(
@@ -240,7 +289,7 @@ class SmokeTests(unittest.TestCase):
         _, bus_mod, _, can_mod = import_modules()
         fake_dll = FakeDll(device_count=1)
 
-        with mock.patch.object(bus_mod, "load_cando_dll", return_value=fake_dll):
+        with fake_native_bus(bus_mod, fake_dll):
             bus = bus_mod.AgxCandoBus(channel=0, bitrate=1_000_000, local_loopback=False)
             try:
                 message = can_mod.Message(
@@ -255,6 +304,7 @@ class SmokeTests(unittest.TestCase):
                 bus.shutdown()
 
         self.assertEqual(len(fake_dll.sent_frames), 1)
+        self.assertEqual(fake_dll.started_mode, bus_mod.CANDO_MODE_ONE_SHOT)
         sent = fake_dll.sent_frames[0]
         self.assertEqual(sent["can_dlc"], 3)
         self.assertEqual(sent["data"], b"\x10\x20\x30")
@@ -266,11 +316,52 @@ class SmokeTests(unittest.TestCase):
             | bus_mod.CANDO_ID_ERR,
         )
 
+    def test_receive_own_messages_false_enables_no_echo_even_with_loopback(self):
+        _, bus_mod, _, can_mod = import_modules()
+        fake_dll = FakeDll(device_count=1)
+
+        with fake_native_bus(bus_mod, fake_dll):
+            bus = bus_mod.AgxCandoBus(
+                channel=0,
+                bitrate=1_000_000,
+                local_loopback=True,
+                receive_own_messages=False,
+            )
+            try:
+                bus.send(can_mod.Message(arbitration_id=0x123, data=b"\x01", is_extended_id=False))
+            finally:
+                bus.shutdown()
+
+        self.assertEqual(
+            fake_dll.started_mode,
+            bus_mod.CANDO_MODE_LOOP_BACK | bus_mod.CANDO_MODE_ONE_SHOT | bus_mod.CANDO_MODE_NO_ECHO_BACK,
+        )
+        self.assertEqual(fake_dll.sent_frames[0]["echo_id"], 0xFFFFFFFF)
+
+    def test_receive_own_messages_true_keeps_loopback_echo_enabled(self):
+        _, bus_mod, _, can_mod = import_modules()
+        fake_dll = FakeDll(device_count=1)
+
+        with fake_native_bus(bus_mod, fake_dll):
+            bus = bus_mod.AgxCandoBus(
+                channel=0,
+                bitrate=1_000_000,
+                local_loopback=True,
+                receive_own_messages=True,
+            )
+            try:
+                bus.send(can_mod.Message(arbitration_id=0x123, data=b"\x01", is_extended_id=False))
+            finally:
+                bus.shutdown()
+
+        self.assertEqual(fake_dll.started_mode, bus_mod.CANDO_MODE_LOOP_BACK | bus_mod.CANDO_MODE_ONE_SHOT)
+        self.assertEqual(fake_dll.sent_frames[0]["echo_id"], 0)
+
     def test_recv_internal_decodes_frame_bits_into_message(self):
         _, bus_mod, _, _ = import_modules()
         fake_dll = FakeDll(device_count=1)
 
-        with mock.patch.object(bus_mod, "load_cando_dll", return_value=fake_dll):
+        with fake_native_bus(bus_mod, fake_dll):
             bus = bus_mod.AgxCandoBus(channel=0, bitrate=500_000, local_loopback=False)
             try:
                 frame = bus_mod.CandoFrame()
@@ -279,7 +370,7 @@ class SmokeTests(unittest.TestCase):
                 frame.data[0] = 0xAB
                 frame.data[1] = 0xCD
                 frame.timestamp_us = 42
-                bus._enqueue_frame(frame)
+                bus._receiver.record = (frame.can_id, frame.can_dlc, bytearray(frame.data[:2]), 1000.0)
 
                 msg, already_filtered = bus._recv_internal(timeout=0)
             finally:
@@ -292,6 +383,127 @@ class SmokeTests(unittest.TestCase):
         self.assertFalse(msg.is_error_frame)
         self.assertEqual(bytes(msg.data), b"\xAB\xCD")
 
+    def test_startup_stops_and_drains_before_starting_controller_and_receiver(self):
+        _, bus_mod, _, _ = import_modules()
+        fake_dll = FakeDll()
+        fake_dll.read_frames.append(bus_mod.CandoFrame())
+
+        with fake_native_bus(bus_mod, fake_dll):
+            bus = bus_mod.AgxCandoBus(local_loopback=False, receive_own_messages=False)
+            try:
+                self.assertEqual(
+                    fake_dll.events,
+                    ["open", "stop", "timing", "drain", "start", "receiver_start"],
+                )
+                self.assertEqual(fake_dll.read_frames, [])
+                self.assertEqual(
+                    fake_dll.started_mode,
+                    bus_mod.CANDO_MODE_ONE_SHOT | bus_mod.CANDO_MODE_NO_ECHO_BACK,
+                )
+            finally:
+                bus.shutdown()
+
+    def test_startup_stop_failure_does_not_drain_or_start(self):
+        _, bus_mod, _, can_mod = import_modules()
+        fake_dll = FakeDll()
+        fake_dll.cando_stop.func = mock.Mock(return_value=False)
+
+        with fake_native_bus(bus_mod, fake_dll):
+            with self.assertRaisesRegex(can_mod.CanInitializationError, "cando_stop failed"):
+                bus_mod.AgxCandoBus()
+
+        self.assertNotIn("drain", fake_dll.events)
+        self.assertIsNone(fake_dll.started_mode)
+        self.assertNotIn("receiver_start", fake_dll.events)
+        self.assertTrue(fake_dll.closed and fake_dll.freed and fake_dll.list_freed)
+
+    def test_startup_drain_failure_closes_handles_without_starting(self):
+        _, bus_mod, _, can_mod = import_modules()
+        fake_dll = FakeDll()
+
+        with fake_native_bus(bus_mod, fake_dll):
+            with mock.patch.object(
+                FakeReceiver, "discard_pending",
+                side_effect=can_mod.CanInitializationError("startup drain timeout"),
+            ):
+                with self.assertRaisesRegex(can_mod.CanInitializationError, "startup drain timeout"):
+                    bus_mod.AgxCandoBus()
+
+        self.assertIsNone(fake_dll.started_mode)
+        self.assertNotIn("receiver_start", fake_dll.events)
+        self.assertTrue(fake_dll.closed and fake_dll.freed and fake_dll.list_freed)
+
+    def test_controller_start_failure_does_not_create_receiver(self):
+        _, bus_mod, _, can_mod = import_modules()
+        fake_dll = FakeDll()
+        fake_dll.cando_start.func = mock.Mock(return_value=False)
+
+        with fake_native_bus(bus_mod, fake_dll):
+            with self.assertRaisesRegex(can_mod.CanInitializationError, "cando_start failed"):
+                bus_mod.AgxCandoBus()
+
+        self.assertIn("drain", fake_dll.events)
+        self.assertNotIn("receiver_start", fake_dll.events)
+        self.assertTrue(fake_dll.closed and fake_dll.freed and fake_dll.list_freed)
+
+    def test_native_drain_calls_helper_without_creating_worker(self):
+        import_modules()
+        native_mod = importlib.import_module("agx_cando.native")
+        native_dll = FakeReceiveDll()
+        vendor = types.SimpleNamespace(cando_frame_read=ctypes.c_void_p(0x1234))
+        device = ctypes.c_void_p(0x5678)
+
+        with mock.patch.object(native_mod, "load_receive_dll", return_value=native_dll):
+            native_mod.NativeReceiver.discard_pending(vendor, device)
+
+        native_dll.agx_rx_drain.func.assert_called_once()
+        actual_device, actual_address = native_dll.agx_rx_drain.func.call_args[0]
+        self.assertEqual(actual_device.value, device.value)
+        self.assertEqual(actual_address.value, vendor.cando_frame_read.value)
+        native_dll.agx_rx_create.func.assert_not_called()
+
+    def test_native_drain_status_failures_raise_initialization_errors(self):
+        _, _, _, can_mod = import_modules()
+        native_mod = importlib.import_module("agx_cando.native")
+        vendor = types.SimpleNamespace(cando_frame_read=ctypes.c_void_p(0x1234))
+
+        for status, message in ((0, "within 250 ms"), (-1, "drain failed"), (2, "drain failed")):
+            with self.subTest(status=status):
+                native_dll = FakeReceiveDll(drain_status=status)
+                with mock.patch.object(native_mod, "load_receive_dll", return_value=native_dll):
+                    with self.assertRaisesRegex(can_mod.CanInitializationError, message):
+                        native_mod.NativeReceiver.discard_pending(vendor, ctypes.c_void_p(1))
+                native_dll.agx_rx_create.func.assert_not_called()
+
+    def test_incompatible_native_abi_fails_before_controller_start(self):
+        _, bus_mod, _, can_mod = import_modules()
+        native_mod = importlib.import_module("agx_cando.native")
+        fake_dll = FakeDll()
+        native_dll = FakeReceiveDll(abi=1)
+
+        with mock.patch.object(bus_mod, "load_cando_dll", return_value=fake_dll):
+            with mock.patch.object(native_mod, "load_receive_dll", return_value=native_dll):
+                with self.assertRaisesRegex(can_mod.CanInitializationError, "Unsupported.*ABI"):
+                    bus_mod.AgxCandoBus()
+
+        native_dll.agx_rx_drain.func.assert_not_called()
+        native_dll.agx_rx_create.func.assert_not_called()
+        self.assertIsNone(fake_dll.started_mode)
+        self.assertTrue(fake_dll.closed and fake_dll.freed and fake_dll.list_freed)
+
+    def test_missing_native_dll_fails_before_controller_start(self):
+        _, bus_mod, _, can_mod = import_modules()
+        native_mod = importlib.import_module("agx_cando.native")
+        fake_dll = FakeDll()
+
+        with mock.patch.object(bus_mod, "load_cando_dll", return_value=fake_dll):
+            with mock.patch.object(native_mod, "load_receive_dll", side_effect=OSError("missing DLL")):
+                with self.assertRaisesRegex(can_mod.CanInitializationError, "Native receiver unavailable"):
+                    bus_mod.AgxCandoBus()
+
+        self.assertIsNone(fake_dll.started_mode)
+        self.assertTrue(fake_dll.closed and fake_dll.freed and fake_dll.list_freed)
+
     def test_load_cando_dll_rejects_non_windows_platforms(self):
         _, _, dll_mod, _ = import_modules()
 
@@ -301,23 +513,34 @@ class SmokeTests(unittest.TestCase):
 
     def test_setup_py_only_allows_windows_installs(self):
         repo_root = pathlib.Path(__file__).resolve().parent.parent
-        result = subprocess.run(
-            [sys.executable, "setup.py", "--name"],
-            cwd=str(repo_root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-        )
+        fake_setuptools = types.ModuleType("setuptools")
+        fake_setuptools.find_packages = mock.Mock(return_value=["agx_cando"])
+        fake_setuptools.setup = mock.Mock()
 
-        if sys.platform == "win32":
-            self.assertEqual(result.returncode, 0, msg=result.stderr)
-            self.assertEqual(result.stdout.strip(), "python-can-agx-cando")
-        else:
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(
-                "can only be built or installed on Windows",
-                result.stderr,
+        with mock.patch.dict(sys.modules, {"setuptools": fake_setuptools}):
+            with mock.patch.object(sys, "platform", "win32"):
+                runpy.run_path(str(repo_root / "setup.py"), run_name="__main__")
+
+            fake_setuptools.setup.assert_called_once()
+            self.assertEqual(
+                fake_setuptools.setup.call_args[1]["name"],
+                "python-can-agx-cando",
             )
+
+            for platform in ("linux", "darwin"):
+                with self.subTest(platform=platform):
+                    fake_setuptools.setup.reset_mock()
+                    fake_setuptools.find_packages.reset_mock()
+                    with mock.patch.object(sys, "platform", platform):
+                        with self.assertRaisesRegex(
+                            RuntimeError,
+                            "can only be built or installed on Windows",
+                        ):
+                            runpy.run_path(
+                                str(repo_root / "setup.py"), run_name="__main__"
+                            )
+                    fake_setuptools.setup.assert_not_called()
+                    fake_setuptools.find_packages.assert_not_called()
 
 
 if __name__ == "__main__":

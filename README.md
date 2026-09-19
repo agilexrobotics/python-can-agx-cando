@@ -1,6 +1,6 @@
 # python-can-agx-cando
 
-Local `python-can` plugin that talks to `cando.dll` directly through `ctypes`.
+Local `python-can` plugin backed by `cando.dll`.
 
 ## Scope
 
@@ -29,8 +29,6 @@ The plugin resolves `cando.dll` in this order:
 1. package-local `agx_cando/bin/x64/cando.dll` for 64-bit Python
 2. package-local `agx_cando/bin/x32/cando.dll` for 32-bit Python
 
-No other fallback path is used by default.
-
 ## Install
 
 ```powershell
@@ -45,11 +43,13 @@ Non-Windows source installs are blocked during packaging.
 
 ## Development
 
-Run the smoke-test suite from the repository root:
+Run the original Python smoke tests (no hardware or test DLL required):
 
 ```powershell
 python -m unittest discover -s tests -t .
 ```
+
+For native implementation, DLL builds and receive policies, see [the native documentation](native/README.md).
 
 Clean build artifacts and Python caches:
 

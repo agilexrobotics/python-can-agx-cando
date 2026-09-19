@@ -1,12 +1,11 @@
 import ctypes
-import collections
 import threading
 import time
-from typing import Optional
 
 from can import BusABC, CanInitializationError, CanOperationError, Message
 
 from .dll import load_cando_dll
+from .native import NativeReceiver
 
 CANDO_MODE_NORMAL = 0
 CANDO_MODE_LISTEN_ONLY = 1 << 0
@@ -18,6 +17,9 @@ CANDO_ID_EXTENDED = 0x80000000
 CANDO_ID_RTR = 0x40000000
 CANDO_ID_ERR = 0x20000000
 CANDO_ID_MASK = 0x1FFFFFFF
+
+RX_QUEUE_MAXLEN = 4096
+RX_IDLE_CLEAR_TIMEOUT = 1.0
 
 _BOOL = ctypes.c_bool
 _U8 = ctypes.c_uint8
@@ -161,16 +163,19 @@ class AgxCandoBus(BusABC):
         receive_own_messages=True,
         **kwargs
     ):
-        super(AgxCandoBus, self).__init__(channel=channel, can_filters=can_filters, **kwargs)
+        super().__init__(channel=channel, can_filters=can_filters, **kwargs)
         self._api = _CandoApi()
         self._channel_index = int(channel or 0)
         self._bitrate = bitrate
         self._receive_own_messages = receive_own_messages
         self._loopback = local_loopback
-        self._queue = collections.deque()
-        self._queue_cond = threading.Condition()
-        self._rx_thread = None  # type: Optional[threading.Thread]
-        self._shutdown_flag = threading.Event()
+        self._receiver = None
+        self._state_cond = threading.Condition()
+        self._shutdown_lock = threading.Lock()
+        self._active_calls = 0
+        self._active_sends = 0
+        self._closing = False
+        self._shutdown_complete = False
         self._list_handle = _VOID_P()
         self._dev_handle = _VOID_P()
         self._filters = can_filters
@@ -209,22 +214,25 @@ class AgxCandoBus(BusABC):
             if not opened:
                 raise CanInitializationError("cando_open failed for channel %s" % self._channel_index)
 
+            if not dll.cando_stop(self._dev_handle):
+                raise CanInitializationError("cando_stop failed before startup drain")
+
             timing = CandoBitTiming(*BITRATE_TABLE[self._bitrate])
             if not dll.cando_set_timing(self._dev_handle, ctypes.byref(timing)):
                 raise CanInitializationError("cando_set_timing failed")
 
+            NativeReceiver.discard_pending(dll, self._dev_handle)
+
             mode = CANDO_MODE_LOOP_BACK if self._loopback else CANDO_MODE_NORMAL
-            if not self._receive_own_messages and not self._loopback:
+            mode |= CANDO_MODE_ONE_SHOT
+            if not self._receive_own_messages:
                 mode |= CANDO_MODE_NO_ECHO_BACK
             if not dll.cando_start(self._dev_handle, mode):
                 raise CanInitializationError("cando_start failed")
+            self._start_receive()
         except Exception:
             self._close_handles()
             raise
-
-        self._rx_thread = threading.Thread(target=self._recv_loop)
-        self._rx_thread.daemon = True
-        self._rx_thread.start()
 
     def _close_handles(self):
         dll = self._api.dll
@@ -249,38 +257,40 @@ class AgxCandoBus(BusABC):
         self._dev_handle = _VOID_P()
         self._list_handle = _VOID_P()
 
-    def _recv_loop(self):
-        dll = self._api.dll
-        while not self._shutdown_flag.is_set():
-            first = CandoFrame()
-            if not dll.cando_frame_read(self._dev_handle, ctypes.byref(first), 10):
-                continue
-            self._enqueue_frame(first)
+    def _start_receive(self):
+        self._receiver = NativeReceiver(self._api.dll, self._dev_handle)
 
-            # Drain any frames already queued in the device without another blocking wait.
-            while not self._shutdown_flag.is_set():
-                frame = CandoFrame()
-                if not dll.cando_frame_read(self._dev_handle, ctypes.byref(frame), 0):
-                    break
-                self._enqueue_frame(frame)
+    def _stop_receive(self):
+        return self._receiver is None or self._receiver.stop()
 
-    def _enqueue_frame(self, frame):
-        record = (
-            int(frame.can_id),
-            int(frame.can_dlc),
-            bytes(frame.data[: frame.can_dlc]),
-            int(frame.timestamp_us),
-        )
-        with self._queue_cond:
-            self._queue.append(record)
-            self._queue_cond.notify()
+    def _destroy_receive(self):
+        if self._receiver is not None:
+            self._receiver.destroy()
+            self._receiver = None
+
+    def _receive_record(self, timeout):
+        return self._receiver.recv(timeout)
+
+    def _enter_call(self, sending=False):
+        with self._state_cond:
+            if self._closing:
+                return False
+            self._active_calls += 1
+            self._active_sends += int(sending)
+            return True
+
+    def _leave_call(self, sending=False):
+        with self._state_cond:
+            self._active_calls -= 1
+            self._active_sends -= int(sending)
+            self._state_cond.notify_all()
 
     def send(self, msg, timeout=None):
         del timeout
         if msg.dlc > 8:
             raise CanOperationError("Classic CAN payload length must be <= 8")
         frame = CandoFrame()
-        frame.echo_id = 0 if (self._receive_own_messages or self._loopback) else 0xFFFFFFFF
+        frame.echo_id = 0 if self._receive_own_messages else 0xFFFFFFFF
         frame.can_id = int(msg.arbitration_id) & CANDO_ID_MASK
         if msg.is_extended_id:
             frame.can_id |= CANDO_ID_EXTENDED
@@ -292,28 +302,24 @@ class AgxCandoBus(BusABC):
         frame.channel = 0
         for idx, value in enumerate(bytes(msg.data)):
             frame.data[idx] = value
-        if not self._api.dll.cando_frame_send(self._dev_handle, ctypes.byref(frame)):
-            raise CanOperationError("cando_frame_send failed")
+        if not self._enter_call(sending=True):
+            raise CanOperationError("CAN bus is closing or closed")
+        try:
+            if not self._api.dll.cando_frame_send(self._dev_handle, ctypes.byref(frame)):
+                raise CanOperationError("cando_frame_send failed")
+        finally:
+            self._leave_call(sending=True)
 
     def _recv_internal(self, timeout):
-        deadline = None
-        if timeout is not None:
-            deadline = time.time() + timeout
-
-        with self._queue_cond:
-            while not self._queue:
-                if timeout == 0:
-                    return None, False
-                if deadline is None:
-                    self._queue_cond.wait()
-                else:
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        return None, False
-                    self._queue_cond.wait(remaining)
-                if self._shutdown_flag.is_set() and not self._queue:
-                    return None, False
-            can_id, dlc, data, timestamp_us = self._queue.popleft()
+        if not self._enter_call():
+            return None, False
+        try:
+            record = self._receive_record(timeout)
+        finally:
+            self._leave_call()
+        if record is None:
+            return None, False
+        can_id, dlc, data, received_at = record
 
         msg = Message(
             arbitration_id=int(can_id & CANDO_ID_MASK),
@@ -323,7 +329,7 @@ class AgxCandoBus(BusABC):
             dlc=dlc,
             data=data,
             channel=self._channel_index,
-            timestamp=time.time(),
+            timestamp=received_at,
         )
         return msg, False
 
@@ -331,15 +337,32 @@ class AgxCandoBus(BusABC):
         self._filters = filters
 
     def shutdown(self):
-        if getattr(self, "_shutdown_flag", None) is None:
+        if getattr(self, "_shutdown_lock", None) is None:
             return
-        self._shutdown_flag.set()
-        with self._queue_cond:
-            self._queue_cond.notify_all()
-        if self._rx_thread and self._rx_thread.is_alive():
-            self._rx_thread.join(timeout=0.2)
-        self._close_handles()
-        super(AgxCandoBus, self).shutdown()
+        with self._shutdown_lock:
+            if self._shutdown_complete:
+                return
+            with self._state_cond:
+                self._closing = True
+                send_deadline = time.monotonic() + 2.0
+                while self._active_sends:
+                    remaining = send_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise CanOperationError("CAN sends still active; reader and handles retained, retry shutdown later")
+                    self._state_cond.wait(remaining)
+            if not self._stop_receive():
+                raise CanOperationError("Native CAN reader did not stop; handles retained, retry shutdown later")
+            deadline = time.monotonic() + 2.0
+            with self._state_cond:
+                while self._active_calls:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise CanOperationError("CAN operations still active; handles retained, retry shutdown later")
+                    self._state_cond.wait(remaining)
+            self._destroy_receive()
+            self._close_handles()
+            super().shutdown()
+            self._shutdown_complete = True
 
     @staticmethod
     def _detect_available_configs():

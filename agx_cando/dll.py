@@ -41,3 +41,12 @@ def load_cando_dll():
         except (AttributeError, FileNotFoundError):
             pass
     return ctypes.WinDLL(str(dll_path))
+
+
+def load_receive_dll():
+    if os.name != "nt":
+        raise OSError("agx_cando is supported on Windows only")
+    dll_path = Path(__file__).resolve().parent / "bin" / arch_dir_name() / "agx_receive.dll"
+    if not dll_path.is_file():
+        raise FileNotFoundError("Required native receiver missing: %s; rebuild with scripts/build_native.py" % dll_path)
+    return ctypes.CDLL(str(dll_path))
