@@ -15,7 +15,7 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 
 setup(
     name="python-can-agx-cando",
-    version="1.0.0",
+    version="1.0.1",
     description="python-can plugin backed by cando.dll via ctypes",
     author="科幻木影",
     long_description=README,
