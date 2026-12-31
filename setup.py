@@ -15,7 +15,7 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 
 setup(
     name="python-can-agx-cando",
-    version="0.1.0",
+    version="1.0.0",
     description="python-can plugin backed by cando.dll via ctypes",
     author="科幻木影",
     long_description=README,
@@ -45,8 +45,8 @@ setup(
     },
     package_data={
         "agx_cando": [
-            "bin/x32/*.dll",
-            "bin/x64/*.dll",
+            "bin/x32/cando.dll",
+            "bin/x64/cando.dll",
         ]
     },
     include_package_data=True,

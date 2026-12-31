@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "python-can-agx-cando"
-version = "0.1.0"
+version = "1.0.0"
 description = "python-can plugin backed by cando.dll via ctypes"
 readme = "README.md"
 authors = [{ name = "科幻木影" }]
@@ -35,6 +35,6 @@ include = ["agx_cando", "agx_cando.*"]
 
 [tool.setuptools.package-data]
 "agx_cando" = [
-    "bin/x32/*.dll",
-    "bin/x64/*.dll",
+    "bin/x32/cando.dll",
+    "bin/x64/cando.dll",
 ]
