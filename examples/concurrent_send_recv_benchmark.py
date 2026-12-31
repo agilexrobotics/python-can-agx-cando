@@ -26,7 +26,9 @@ def main():
     bus = can.Bus(
         interface="agx_cando",
         channel=0,
-        bitrate=bitrate
+        bitrate=bitrate,
+        local_loopback=True,
+        receive_own_messages=True,
     )
 
     send_times = {}
@@ -37,31 +39,26 @@ def main():
     lock = threading.Lock()
     done = threading.Event()
 
-    def receiver():
+    def receiver(msg):
         nonlocal recv_count
-        while not done.is_set():
-            msg = bus.recv(timeout=1.0)
-            if msg is None:
-                continue
-            data = bytes(msg.data)
-            if len(data) < 4:
-                continue
-            seq = int.from_bytes(data[:4], byteorder="little", signed=False)
-            with lock:
-                sent_at = send_times.get(seq)
-            if sent_at is None:
-                continue
+        if (msg.is_error_frame or msg.is_remote_frame or msg.is_extended_id or
+                msg.arbitration_id != base_id or len(msg.data) != 4):
+            return
+        seq = int.from_bytes(msg.data, byteorder="little")
+        with lock:
+            sent_at = send_times.pop(seq, None)
+        if sent_at is not None:
             latencies_ms.append((time.perf_counter() - sent_at) * 1000.0)
             recv_count += 1
             if recv_count >= frame_count:
                 done.set()
 
-    rx_thread = threading.Thread(target=receiver, daemon=True)
-    rx_thread.start()
+    notifier = None
 
     started_at = time.perf_counter()
     next_send_at = started_at
     try:
+        notifier = can.Notifier(bus, [receiver], timeout=0.05)
         for seq in range(frame_count):
             if args.target_fps and args.target_fps > 0:
                 interval_s = 1.0 / args.target_fps
@@ -84,14 +81,19 @@ def main():
                     time.sleep(args.send_interval_ms / 1000.0)
             except Exception:
                 failed_at = seq
-                done.set()
                 break
-        done.wait(timeout=10.0)
+        if failed_at is None:
+            done.wait(timeout=10.0)
         total_ms = (time.perf_counter() - started_at) * 1000.0
     finally:
-        done.set()
-        rx_thread.join(timeout=1.0)
-        bus.shutdown()
+        try:
+            if notifier is not None:
+                notifier.stop()
+        finally:
+            bus.shutdown()
+
+    if notifier.exception is not None:
+        raise notifier.exception
 
     print("frame_count:", frame_count)
     print("sent:", send_count)
@@ -114,7 +116,7 @@ def main():
     else:
         print("No latency samples collected.")
 
-    return 0 if recv_count == frame_count else 1
+    return 0 if recv_count == send_count == frame_count else 1
 
 
 if __name__ == "__main__":

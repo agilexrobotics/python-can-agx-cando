@@ -13,10 +13,7 @@ except ImportError:
     CanProtocol = None
 
 CANDO_MODE_NORMAL = 0
-CANDO_MODE_LISTEN_ONLY = 1 << 0
 CANDO_MODE_LOOP_BACK = 1 << 1
-CANDO_MODE_ONE_SHOT = 1 << 3
-CANDO_MODE_NO_ECHO_BACK = 1 << 8
 
 CANDO_ID_EXTENDED = 0x80000000
 CANDO_ID_RTR = 0x40000000
@@ -27,7 +24,7 @@ CHANNEL_FD = 0x100
 HW_TIMESTAMP = 0x10
 OVERFLOW, FD, BRS, ESI = 1, 2, 4, 8
 READ_TIMEOUT = 15
-NO_ECHO = 0xFFFFFFFF
+RX_ECHO_ID = 0xFFFFFFFF
 DLC_LENGTHS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64)
 
 _BOOL = ctypes.c_bool
@@ -55,13 +52,6 @@ class CandoFrameFD(ctypes.Structure):
     _fields_ = CandoFrame._fields_[:-2] + [("data", _U8 * 64), ("timestamp_us", _U32)]
 
 
-class _DeviceInfo(object):
-    def __init__(self, serial, fw_version, hw_version):
-        self.serial = serial
-        self.fw_version = fw_version
-        self.hw_version = hw_version
-
-
 class _CandoApi(object):
     def __init__(self):
         self.dll = load_cando_dll()
@@ -86,10 +76,6 @@ class _CandoApi(object):
         dll.cando_open.restype = _BOOL
         dll.cando_close.argtypes = [_VOID_P]
         dll.cando_close.restype = _BOOL
-        dll.cando_get_serial_number_str.argtypes = [_VOID_P]
-        dll.cando_get_serial_number_str.restype = ctypes.c_wchar_p
-        dll.cando_get_dev_info.argtypes = [_VOID_P, ctypes.POINTER(_U32), ctypes.POINTER(_U32)]
-        dll.cando_get_dev_info.restype = _BOOL
         dll.cando_channel_set_bitrate.argtypes = [_VOID_P, _U8, _U32]
         dll.cando_channel_set_bitrate.restype = _BOOL
         dll.cando_start.argtypes = [_VOID_P, _U32]
@@ -128,32 +114,6 @@ class _CandoApi(object):
         finally:
             self.dll.cando_list_free(list_handle)
 
-    def describe(self, index):
-        list_handle = _VOID_P()
-        dev_handle = _VOID_P()
-        if not self.dll.cando_list_malloc(ctypes.byref(list_handle)):
-            raise CanInitializationError("cando_list_malloc failed")
-        try:
-            if not self.dll.cando_list_scan(list_handle):
-                raise CanInitializationError("cando_list_scan failed")
-            if not self.dll.cando_malloc(list_handle, index, ctypes.byref(dev_handle)):
-                raise CanInitializationError("cando_malloc failed for channel %s" % index)
-            try:
-                if not self.dll.cando_open(dev_handle):
-                    raise CanInitializationError("cando_open failed for channel %s" % index)
-                fw = _U32()
-                hw = _U32()
-                serial = self.dll.cando_get_serial_number_str(dev_handle) or ""
-                if not self.dll.cando_get_dev_info(dev_handle, ctypes.byref(fw), ctypes.byref(hw)):
-                    raise CanInitializationError("cando_get_dev_info failed")
-                return _DeviceInfo(serial=serial, fw_version=int(fw.value), hw_version=int(hw.value))
-            finally:
-                if dev_handle:
-                    self.dll.cando_close(dev_handle)
-                    self.dll.cando_free(dev_handle)
-        finally:
-            self.dll.cando_list_free(list_handle)
-
 
 class AgxCandoBus(BusABC):
     def __init__(
@@ -178,8 +138,6 @@ class AgxCandoBus(BusABC):
         if CanProtocol is not None and fd:
             self._can_protocol = CanProtocol.CAN_FD
         self._read_lock = threading.Lock()
-        self._last_timestamp = None
-        self._last_read_at = None
         self._state_cond = threading.Condition()
         self._shutdown_lock = threading.Lock()
         self._active_calls = 0
@@ -187,7 +145,6 @@ class AgxCandoBus(BusABC):
         self._shutdown_complete = False
         self._list_handle = _VOID_P()
         self._dev_handle = _VOID_P()
-        self._filters = can_filters
 
         self._open_device()
         self.channel_info = "agx_cando channel=%s" % self._channel_index
@@ -208,7 +165,7 @@ class AgxCandoBus(BusABC):
             count = _U8()
             if not dll.cando_list_num(self._list_handle, ctypes.byref(count)):
                 raise CanInitializationError("cando_list_num failed")
-            if int(count.value) <= self._channel_index:
+            if not 0 <= self._channel_index < count.value:
                 raise CanInitializationError(
                     "Channel %s out of range, detected %s device(s)"
                     % (self._channel_index, int(count.value))
@@ -216,13 +173,11 @@ class AgxCandoBus(BusABC):
 
             if not dll.cando_malloc(self._list_handle, self._channel_index, ctypes.byref(self._dev_handle)):
                 raise CanInitializationError("cando_malloc failed for channel %s" % self._channel_index)
-            opened = False
             for _ in range(20):
                 if dll.cando_open(self._dev_handle):
-                    opened = True
                     break
                 time.sleep(0.1)
-            if not opened:
+            else:
                 raise CanInitializationError("cando_open failed for channel %s" % self._channel_index)
 
             if not dll.cando_stop(self._dev_handle):
@@ -236,15 +191,11 @@ class AgxCandoBus(BusABC):
             self._discard_pending()
 
             mode = CANDO_MODE_LOOP_BACK if self._loopback else CANDO_MODE_NORMAL
-            mode |= CANDO_MODE_ONE_SHOT
             if self._fd:
                 if not dll.cando_channel_start(self._dev_handle, 0, mode | HW_TIMESTAMP | CHANNEL_FD):
                     raise CanInitializationError("cando_channel_start failed")
-            else:
-                if not self._receive_own_messages:
-                    mode |= CANDO_MODE_NO_ECHO_BACK
-                if not dll.cando_start(self._dev_handle, mode):
-                    raise CanInitializationError("cando_start failed")
+            elif not dll.cando_start(self._dev_handle, mode):
+                raise CanInitializationError("cando_start failed")
         except Exception:
             self._close_handles()
             raise
@@ -324,7 +275,8 @@ class AgxCandoBus(BusABC):
         if len(msg.data) != (0 if msg.is_remote_frame else msg.dlc):
             raise CanOperationError("Payload does not match DLC")
         frame = CandoFrameFD() if fd else CandoFrame()
-        frame.echo_id = 0 if self._receive_own_messages else NO_ECHO
+        # A transmitted 0xFFFFFFFF can make the adapter report an echo as peer traffic.
+        frame.echo_id = 0
         frame.can_id = msg.arbitration_id
         if msg.is_extended_id:
             frame.can_id |= CANDO_ID_EXTENDED
@@ -368,13 +320,8 @@ class AgxCandoBus(BusABC):
             if frame is not None:
                 if frame.flags & OVERFLOW:
                     raise CanOperationError("CAN receive overflow")
-                if frame.channel == 0 and (self._receive_own_messages or frame.echo_id == NO_ECHO):
-                    now = time.monotonic()
-                    if (self._last_timestamp is None or now - self._last_read_at >= 2147.483648 or
-                            (frame.timestamp_us - self._last_timestamp) % (1 << 32) < (1 << 31)):
-                        self._last_timestamp = frame.timestamp_us
-                        self._last_read_at = now
-                        return self._decode(frame)
+                if frame.channel == 0 and (self._receive_own_messages or frame.echo_id == RX_ECHO_ID):
+                    return self._decode(frame)
             if deadline is not None and time.monotonic() >= deadline:
                 return None
         raise CanOperationError("CAN bus is closing or closed")
@@ -399,11 +346,8 @@ class AgxCandoBus(BusABC):
             timestamp=time.time(),
         )
         if hasattr(msg, "is_rx"):
-            msg.is_rx = frame.echo_id == NO_ECHO
+            msg.is_rx = frame.echo_id == RX_ECHO_ID
         return msg
-
-    def set_filters(self, filters=None):
-        self._filters = filters
 
     def shutdown(self):
         if getattr(self, "_shutdown_lock", None) is None:

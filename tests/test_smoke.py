@@ -1,4 +1,3 @@
-import contextlib
 import ctypes
 import importlib
 import pathlib
@@ -101,8 +100,6 @@ class FakeDll:
         self.cando_free = FakeCFunc(self._cando_free)
         self.cando_open = FakeCFunc(self._cando_open)
         self.cando_close = FakeCFunc(self._cando_close)
-        self.cando_get_serial_number_str = FakeCFunc(self._cando_get_serial_number_str)
-        self.cando_get_dev_info = FakeCFunc(self._cando_get_dev_info)
         self.cando_channel_set_bitrate = FakeCFunc(self._cando_channel_set_bitrate)
         self.cando_start = FakeCFunc(self._cando_start)
         self.cando_stop = FakeCFunc(self._cando_stop)
@@ -153,16 +150,6 @@ class FakeDll:
     def _cando_close(self, handle):
         del handle
         self.closed = True
-        return True
-
-    def _cando_get_serial_number_str(self, handle):
-        del handle
-        return "FAKE-SERIAL"
-
-    def _cando_get_dev_info(self, handle, fw_ptr, hw_ptr):
-        del handle
-        fw_ptr._obj.value = 0x11
-        hw_ptr._obj.value = 0x22
         return True
 
     def _cando_channel_set_bitrate(self, handle, channel, bitrate):
@@ -276,7 +263,7 @@ class SmokeTests(unittest.TestCase):
                 bus.shutdown()
 
         self.assertEqual(len(fake_dll.sent_frames), 1)
-        self.assertEqual(fake_dll.started_mode, bus_mod.CANDO_MODE_ONE_SHOT)
+        self.assertEqual(fake_dll.started_mode, bus_mod.CANDO_MODE_NORMAL)
         sent = fake_dll.sent_frames[0]
         self.assertEqual(sent["can_dlc"], 3)
         self.assertEqual(sent["data"], bytes(3))
@@ -311,9 +298,9 @@ class SmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(can_mod.CanInitializationError, "cando_channel_set_bitrate"):
                 bus_mod.AgxCandoBus(bitrate=500_000)
         self.assertNotIn("start", dll.events)
-        self.assertNotIn("receiver_start", dll.events)
+        self.assertTrue(dll.closed and dll.freed and dll.list_freed)
 
-    def test_receive_own_messages_false_enables_no_echo_even_with_loopback(self):
+    def test_classic_filters_echo_without_suppressing_hardware_echo(self):
         _, bus_mod, _, can_mod = import_modules()
         fake_dll = FakeDll(device_count=1)
 
@@ -326,14 +313,18 @@ class SmokeTests(unittest.TestCase):
             )
             try:
                 bus.send(can_mod.Message(arbitration_id=0x123, data=b"\x01", is_extended_id=False))
+                self.assertEqual(fake_dll.started_mode, bus_mod.CANDO_MODE_LOOP_BACK)
+                self.assertEqual(fake_dll.sent_frames[0]["echo_id"], 0)
+                for echo in (0, 0xFFFFFFFF):
+                    frame = bus_mod.CandoFrame(echo_id=echo, can_id=0x123, can_dlc=1)
+                    frame.data[0] = 1
+                    fake_dll.read_frames.append(frame)
+                msg, _ = bus._recv_internal(0.1)
+                self.assertTrue(msg.is_rx)
+                self.assertEqual(bytes(msg.data), b"\x01")
+                self.assertEqual(fake_dll.read_frames, [])
             finally:
                 bus.shutdown()
-
-        self.assertEqual(
-            fake_dll.started_mode,
-            bus_mod.CANDO_MODE_LOOP_BACK | bus_mod.CANDO_MODE_ONE_SHOT | bus_mod.CANDO_MODE_NO_ECHO_BACK,
-        )
-        self.assertEqual(fake_dll.sent_frames[0]["echo_id"], 0xFFFFFFFF)
 
     def test_receive_own_messages_true_keeps_loopback_echo_enabled(self):
         _, bus_mod, _, can_mod = import_modules()
@@ -351,7 +342,7 @@ class SmokeTests(unittest.TestCase):
             finally:
                 bus.shutdown()
 
-        self.assertEqual(fake_dll.started_mode, bus_mod.CANDO_MODE_LOOP_BACK | bus_mod.CANDO_MODE_ONE_SHOT)
+        self.assertEqual(fake_dll.started_mode, bus_mod.CANDO_MODE_LOOP_BACK)
         self.assertEqual(fake_dll.sent_frames[0]["echo_id"], 0)
 
     def test_recv_internal_decodes_frame_bits_into_message(self):
@@ -396,7 +387,7 @@ class SmokeTests(unittest.TestCase):
                 self.assertEqual(fake_dll.read_frames, [])
                 self.assertEqual(
                     fake_dll.started_mode,
-                    bus_mod.CANDO_MODE_ONE_SHOT | bus_mod.CANDO_MODE_NO_ECHO_BACK,
+                    bus_mod.CANDO_MODE_NORMAL,
                 )
             finally:
                 bus.shutdown()
@@ -445,7 +436,7 @@ class SmokeTests(unittest.TestCase):
             bus = mod.AgxCandoBus(fd=True, data_bitrate=2000000, local_loopback=False)
         self.addCleanup(bus.shutdown)
         self.assertEqual(ctypes.sizeof(mod.CandoFrameFD), 80)
-        self.assertEqual(dll.started_mode, 0x118)
+        self.assertEqual(dll.started_mode, mod.HW_TIMESTAMP | mod.CHANNEL_FD)
         dll.cando_channel_set_dbitrate.func.assert_called_once_with(bus._dev_handle, 0, 2000000)
         for dlc, size in enumerate([0,1,2,3,4,5,6,7,8,12,16,20,24,32,48,64]):
             data = bytes(range(size))
@@ -486,22 +477,48 @@ class SmokeTests(unittest.TestCase):
         dll.read_frames.append(mod.CandoFrame(flags=1))
         with self.assertRaisesRegex(can.CanOperationError, "overflow"):
             bus._recv_internal(0)
-        dll.cando_dev_last_error.func = lambda h: 38
-        with self.assertRaisesRegex(can.CanOperationError, "38"):
-            bus._recv_internal(None)
+        for error in (17, 38):
+            dll.cando_dev_last_error.func = mock.Mock(return_value=error)
+            with self.assertRaisesRegex(can.CanOperationError, "error %d" % error):
+                bus._recv_internal(None)
 
-    def test_echo_filter_timestamp_regression_and_wrap(self):
-        _, mod, _, _ = import_modules()
+    def test_fd_software_filter_preserves_identical_peer_frame(self):
+        _, mod, _, can = import_modules()
         dll = FakeDll()
         with fake_bus(mod, dll):
             bus = mod.AgxCandoBus(fd=True, receive_own_messages=False)
         self.addCleanup(bus.shutdown)
-        dll.read_frames.extend([mod.CandoFrameFD(echo_id=0, can_id=1),
-            mod.CandoFrameFD(echo_id=0xFFFFFFFF, can_id=2, timestamp_us=0xFFFFFFFE),
-            mod.CandoFrameFD(echo_id=0xFFFFFFFF, can_id=3, timestamp_us=0xFFFFFFFD),
-            mod.CandoFrameFD(echo_id=0xFFFFFFFF, can_id=4, timestamp_us=1)])
-        self.assertEqual(bus._recv_internal(0.1)[0].arbitration_id, 2)
-        self.assertEqual(bus._recv_internal(0.1)[0].arbitration_id, 4)
+        bus.send(can.Message(arbitration_id=0x123, is_fd=True, data=bytes(64)))
+        echo = dll.cando_frame_send_fd.func.call_args[0][2]._obj
+        self.assertEqual(echo.echo_id, 0)
+        peer = mod.CandoFrameFD.from_buffer_copy(echo)
+        peer.echo_id = 0xFFFFFFFF
+        dll.read_frames.extend([echo, peer])
+        msg, _ = bus._recv_internal(0.1)
+        self.assertTrue(msg.is_rx and msg.is_fd)
+        self.assertEqual(msg.dlc, 64)
+        self.assertEqual(dll.read_frames, [])
+
+    def test_mixed_frames_keep_dll_order_across_timestamp_regression_and_wrap(self):
+        _, mod, _, _ = import_modules()
+        dll = FakeDll()
+        with fake_bus(mod, dll):
+            bus = mod.AgxCandoBus(fd=True, receive_own_messages=True)
+        self.addCleanup(bus.shutdown)
+        dll.read_frames.extend([
+            mod.CandoFrameFD(echo_id=0xFFFFFFFF, can_id=1, timestamp_us=930802056),
+            mod.CandoFrameFD(echo_id=0, can_id=2, timestamp_us=930670676),
+            mod.CandoFrameFD(echo_id=0xFFFFFFFF, can_id=3, flags=mod.FD, timestamp_us=1414248409),
+            mod.CandoFrameFD(echo_id=0xFFFFFFFF, can_id=4, timestamp_us=930627944),
+            mod.CandoFrameFD(echo_id=0xFFFFFFFF, can_id=5, timestamp_us=0xFFFFFFFE),
+            mod.CandoFrameFD(echo_id=0xFFFFFFFF, can_id=6, timestamp_us=1),
+        ])
+        for expected in range(1, 7):
+            msg, _ = bus._recv_internal(0)
+            self.assertIsNotNone(msg)
+            self.assertEqual(msg.arbitration_id, expected)
+            self.assertEqual(msg.is_rx, expected != 2)
+            self.assertEqual(msg.is_fd, expected == 3)
 
     def test_shutdown_interrupts_infinite_read(self):
         _, mod, _, can = import_modules()
@@ -526,6 +543,35 @@ class SmokeTests(unittest.TestCase):
         bus.shutdown()
         worker.join(1)
         self.assertTrue(stopped.is_set() and dll.freed)
+
+    def test_repeated_load_uses_only_packaged_dll_without_changing_path(self):
+        _, _, dll_mod, _ = import_modules()
+        for arch in ("x32", "x64"):
+            with self.subTest(arch=arch), mock.patch.object(dll_mod, "arch_dir_name", return_value=arch):
+                path = dll_mod.resolve_cando_dll_path()
+                self.assertEqual(path.parts[-3:], ("bin", arch, "cando.dll"))
+                windows = types.SimpleNamespace(name="nt", environ={"PATH": "initial"}, pathsep=";")
+                with mock.patch.object(dll_mod, "os", windows), mock.patch.object(
+                    ctypes, "WinDLL", create=True
+                ) as load:
+                    dll_mod.load_cando_dll()
+                    dll_mod.load_cando_dll()
+                    self.assertEqual(load.call_args_list, [mock.call(str(path))] * 2)
+                    self.assertEqual(dll_mod.os.environ["PATH"], "initial")
+
+    def test_missing_dll_reports_selected_architecture(self):
+        _, _, dll_mod, _ = import_modules()
+        with mock.patch.object(dll_mod, "arch_dir_name", return_value="missing-arch"):
+            with self.assertRaisesRegex(FileNotFoundError, "missing-arch"):
+                dll_mod.resolve_cando_dll_path()
+
+    def test_negative_adapter_index_is_rejected_before_open(self):
+        _, mod, _, can = import_modules()
+        dll = FakeDll()
+        with fake_bus(mod, dll), self.assertRaisesRegex(can.CanInitializationError, "out of range"):
+            mod.AgxCandoBus(channel=-1)
+        self.assertNotIn("open", dll.events)
+        self.assertTrue(dll.list_freed)
 
     def test_load_cando_dll_rejects_non_windows_platforms(self):
         _, _, dll_mod, _ = import_modules()
