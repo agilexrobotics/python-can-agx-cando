@@ -37,11 +37,11 @@ finally:
 
 Use `is_fd=True` on outgoing FD messages. `Message.dlc` is a byte count: 0–8, 12, 16, 20, 24, 32, 48 or 64. Other sizes are rejected, not padded. FD mode also accepts classic frames. BRS and ESI are passed through; FD remote frames and error-frame transmission are not supported.
 
-Startup drains stale frames before starting the controller. `recv()` reads directly from the DLL, without a background queue. Frames are returned in DLL order, even if device timestamps go backwards. Message timestamps use host time at readout, not bus arrival time. Stop listeners before shutdown; closing interrupts blocked reads with `CanOperationError`. A successful send does not confirm peer acknowledgement.
+Startup drains stale frames before starting the controller. `recv()` reads from the DLL's internal receive queue without a Python background thread. Frames are returned in DLL order, even if device timestamps go backwards. Message timestamps use host time at readout, not bus arrival time. Stop listeners before shutdown; closing interrupts blocked reads with `CanOperationError`. A successful send does not confirm peer acknowledgement.
 
 ### Continuous reception
 
-Both modes keep hardware echoes identifiable. With `receive_own_messages=False`, the plugin discards echoes while reading, not while sending. With it enabled, echoes have `is_rx=False`. For sustained transmission, keep reading even on a send-only adapter: unread echoes can fill the device buffers. Use one consumer per bus; do not call `bus.recv()` alongside a Notifier.
+Both modes keep hardware echoes identifiable. With `receive_own_messages=False`, the plugin discards echoes while reading, not while sending. With it enabled, echoes have `is_rx=False`. For sustained transmission, keep reading even on a send-only adapter: unread frames can fill the DLL's 4096-frame queue and raise a receive-overflow error. Use one consumer per bus; do not call `bus.recv()` alongside a Notifier.
 
 ```python
 with can.Bus(interface="agx_cando", channel=0, bitrate=1_000_000,
